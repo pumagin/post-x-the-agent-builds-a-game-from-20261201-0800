@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Asteroid Dodge — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070b14; overflow: hidden; }
+  body { width: 1920px; height: 1080px; font-family: "DejaVu Sans Mono", monospace; }
+  #top { height: 92px; display: flex; align-items: center; justify-content: space-between;
+         padding: 0 60px; color: #e8f0ff; }
+  #top .t { font-size: 40px; font-weight: bold; letter-spacing: 2px; }
+  #top .t .dot { color: #ff2e88; }
+  #top .s { font-size: 32px; color: #9fd8ff; }
+  #wrap { display: flex; justify-content: center; }
+  canvas { display: block; background: #0a0f1e; border: 3px solid #22345e; border-radius: 12px; }
+  #foot { height: 78px; display: flex; align-items: center; justify-content: center;
+          color: #7f8db0; font-size: 30px; letter-spacing: 1px; }
+  #foot b { color: #ffd23e; }
+</style>
+</head>
+<body>
+<div id="top"><div class="t">ASTEROID DODGE <span class="dot">●</span> ONE PROMPT, ONE GAME</div><div class="s" id="hud">SCORE 0 &nbsp;·&nbsp; LIVES ♥♥♥</div></div>
+<div id="wrap"><canvas id="g" width="1800" height="880"></canvas></div>
+<div id="foot">Arrow keys / A D to move &nbsp;·&nbsp; dodge the rocks &nbsp;·&nbsp; <b>built by my AI agent on make.fun</b></div>
+<script>
+"use strict";
+// Asteroid Dodge — a tiny browser game built from one prompt.
+// Prompt: "Build me a tiny browser game: a spaceship dodges falling
+// asteroids. Arrow keys to move. Score for every dodge. One HTML file."
+const cv = document.getElementById('g');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get('autoplay') === '1';
+
+// Deterministic RNG (mulberry32) so every run plays the same.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261201);
+
+const ship = { x: W / 2, y: H - 90, w: 84, h: 56, vx: 0, speed: 620 }; // px per second
+let asteroids = [], stars = [], parts = [];
+let score = 0, lives = 3, tick = 0, over = false, overTime = 0, shield = 0;
+let spawnTimer = 0, elapsed = 0, lastT = 0;
+let keys = { left: false, right: false };
+
+for (let i = 0; i < 130; i++)
+  stars.push({ x: rng() * W, y: rng() * H, s: rng() * 2.2 + 0.6, v: 12 + rng() * 45 }); // px per second
+
+function spawnAsteroid() {
+  const r = 22 + rng() * 34;
+  asteroids.push({
+    x: 60 + rng() * (W - 120), y: -r - 10, r,
+    vy: 170 + rng() * 170 + Math.min(90, score * 2), // px per second
+    vx: (rng() - 0.5) * 70, rot: rng() * Math.PI * 2, vr: (rng() - 0.5) * 2.2,
+    verts: Array.from({ length: 9 }, (_, i) => 0.72 + rng() * 0.5),
+    shade: 120 + Math.floor(rng() * 60)
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, sp = 60 + rng() * 200; // px per second
+    parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.4 + rng() * 0.5, color });
+  }
+}
+
+function reset() {
+  asteroids = []; parts = []; score = 0; lives = 3; over = false; overTime = 0; spawnTimer = 0;
+  ship.x = W / 2; ship.vx = 0;
+}
+
+function step(dt) {
+  tick++;
+  elapsed += dt;
+  // starfield drift
+  for (const s of stars) { s.y += s.v * dt; if (s.y > H) { s.y = -2; s.x = rng() * W; } }
+  if (over) {
+    overTime += dt;
+    if (overTime > 2 && AUTOPLAY) reset(); // autoplay restarts by itself
+    return;
+  }
+  spawnTimer += dt;
+  if (spawnTimer > 0.55) { spawnTimer = 0; spawnAsteroid(); }
+  // --- ship control: human keys, or the autoplay pilot ---
+  let dir = 0;
+  if (keys.left) dir -= 1;
+  if (keys.right) dir += 1;
+  if (AUTOPLAY) {
+    // steer toward the widest gap among asteroids near the ship
+    let threat = null, best = 1e9;
+    for (const a of asteroids) {
+      const dy = (ship.y - a.y);
+      if (dy > 0 && dy < 340 && Math.abs(a.x - ship.x) < a.r + 130) {
+        const d = Math.abs(a.x - ship.x);
+        if (d < best) { best = d; threat = a; }
+      }
+    }
+    if (threat) dir = threat.x > ship.x ? -1 : 1;
+    else dir = (W / 2 - ship.x) > 30 ? 1 : ((W / 2 - ship.x) < -30 ? -1 : 0);
+  }
+  ship.vx = dir * ship.speed;
+  ship.x = Math.max(50, Math.min(W - 50, ship.x + ship.vx * dt));
+  if (shield > 0) shield -= dt;
+  // --- asteroids ---
+  for (let i = asteroids.length - 1; i >= 0; i--) {
+    const a = asteroids[i];
+    a.y += a.vy * dt; a.x += a.vx * dt; a.rot += a.vr * dt;
+    if (a.x < a.r) { a.x = a.r; a.vx = Math.abs(a.vx); }
+    if (a.x > W - a.r) { a.x = W - a.r; a.vx = -Math.abs(a.vx); }
+    if (a.y - a.r > H) { asteroids.splice(i, 1); score++; burst(a.x, H - 6, '#ffd23e', 6); continue; }
+    const dx = a.x - ship.x, dy = a.y - ship.y;
+    const rr = a.r * 0.82 + 26;
+    if (shield <= 0 && dx * dx + dy * dy < rr * rr) {
+      lives--; shield = 1.5; burst(ship.x, ship.y, '#ff5b5b', 26);
+      asteroids.splice(i, 1);
+      if (lives <= 0) { over = true; overTime = 0; burst(ship.x, ship.y, '#ff9d00', 60); }
+    }
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  document.getElementById('hud').textContent =
+    'SCORE ' + score + '  ·  LIVES ' + '♥'.repeat(Math.max(0, lives)) + '♡'.repeat(Math.max(0, 3 - lives));
+}
+
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  if (shield > 0 && Math.floor(elapsed * 10) % 2 === 0) ctx.globalAlpha = 0.35;
+  // flame
+  const fl = 18 + Math.sin(elapsed * 30) * 7;
+  ctx.fillStyle = '#ff9d00';
+  ctx.beginPath();
+  ctx.moveTo(-14, 26); ctx.lineTo(0, 26 + fl); ctx.lineTo(14, 26); ctx.closePath(); ctx.fill();
+  // hull
+  const grad = ctx.createLinearGradient(0, -30, 0, 28);
+  grad.addColorStop(0, '#8fd8ff'); grad.addColorStop(1, '#2b6cb0');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(0, -30); ctx.lineTo(30, 24); ctx.lineTo(12, 16); ctx.lineTo(-12, 16); ctx.lineTo(-30, 24);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#123a5e';
+  ctx.beginPath(); ctx.arc(0, -4, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#bfe9ff';
+  ctx.beginPath(); ctx.arc(0, -6, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawAsteroid(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+  ctx.fillStyle = 'rgb(' + a.shade + ',' + (a.shade - 18) + ',' + (a.shade - 44) + ')';
+  ctx.strokeStyle = '#5c4a3a'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  for (let i = 0; i < a.verts.length; i++) {
+    const ang = (i / a.verts.length) * Math.PI * 2;
+    const r = a.r * a.verts[i];
+    i === 0 ? ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r)
+            : ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.arc(-a.r * 0.3, -a.r * 0.2, a.r * 0.22, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(a.r * 0.35, a.r * 0.3, a.r * 0.16, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.fillStyle = '#0a0f1e';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#cfe4ff';
+  for (const s of stars) { ctx.globalAlpha = 0.35 + (s.s / 2.8) * 0.65; ctx.fillRect(s.x, s.y, s.s, s.s); }
+  ctx.globalAlpha = 1;
+  for (const a of asteroids) drawAsteroid(a);
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, p.life / 0.9);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+  }
+  ctx.globalAlpha = 1;
+  if (!over) drawShip();
+  if (over) {
+    ctx.fillStyle = 'rgba(4,6,12,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff5b5b';
+    ctx.font = 'bold 92px "DejaVu Sans Mono", monospace';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 30);
+    ctx.fillStyle = '#e8f0ff';
+    ctx.font = 'bold 54px "DejaVu Sans Mono", monospace';
+    ctx.fillText('SCORE  ' + score, W / 2, H / 2 + 60);
+    ctx.fillStyle = '#9fd8ff';
+    ctx.font = '36px "DejaVu Sans Mono", monospace';
+    ctx.fillText(AUTOPLAY ? 'restarting…' : 'press R to play again', W / 2, H / 2 + 140);
+  }
+}
+
+function loop(t) {
+  const now = t || 0;
+  let dt = lastT ? (now - lastT) / 1000 : 0.016;
+  lastT = now;
+  if (dt > 0.05) dt = 0.05; // clamp tab-switch jumps
+  step(dt); draw(); requestAnimationFrame(loop);
+}
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') keys.left = true;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') keys.right = true;
+  if ((e.key === 'r' || e.key === 'R') && over) reset();
+});
+addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') keys.left = false;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') keys.right = false;
+});
+loop();
+</script>
+</body>
+</html>
